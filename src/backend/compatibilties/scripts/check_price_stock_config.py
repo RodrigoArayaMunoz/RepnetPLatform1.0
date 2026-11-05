@@ -71,7 +71,10 @@ def checked_profile() -> dict:
                            endpoint.window_seconds)
         if actual_endpoint != expected:
             raise RuntimeError(f"El limitador de {name} no coincide con la configuracion")
-        if endpoint.client.connection_pool.connection_kwargs != limiter.client.connection_pool.connection_kwargs:
+        # Match the configured connection used by CombinedRateLimiter. Pool
+        # kwargs also contain per-client objects in newer redis-py versions;
+        # comparing those by identity incorrectly rejects the same Redis URL.
+        if endpoint.redis_url != limiter.redis_url:
             raise RuntimeError(f"{name} debe compartir Redis con el presupuesto global")
         endpoint_profiles.update({
             f"{name}_requests_per_second": actual_endpoint[0],

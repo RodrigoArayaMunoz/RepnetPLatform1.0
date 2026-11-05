@@ -352,6 +352,28 @@ class PerformanceProfileTests(unittest.TestCase):
         profile = checked_profile()
         self.assertEqual(profile["pictures_http_timeout_seconds"], settings.ml_item_pictures_http_timeout_seconds)
 
+    def test_shared_redis_accepts_distinct_internal_client_objects(self):
+        # New redis-py versions add per-client objects to connection_kwargs.
+        # Their identity does not indicate a different Redis server/database.
+        for endpoint in (ITEM_PICTURES_RATE_LIMITER, COMPATIBILITY_RATE_LIMITER):
+            with self.subTest(endpoint=endpoint.namespace), \
+                    patch.dict(endpoint.client.connection_pool.connection_kwargs,
+                               {"retry": object(), "maint_notifications_pool_handler": object()}), \
+                    patch.dict(WRITE_RATE_LIMITER.client.connection_pool.connection_kwargs,
+                               {"retry": object(), "maint_notifications_pool_handler": object()}):
+                self.assertEqual(endpoint.redis_url, WRITE_RATE_LIMITER.redis_url)
+                checked_profile()
+
+    def test_separate_redis_server_database_or_credentials_are_rejected(self):
+        for endpoint in (ITEM_PICTURES_RATE_LIMITER, COMPATIBILITY_RATE_LIMITER):
+            for url in ("redis://other-host:6379/0", "redis://redis:6379/7",
+                        "rediss://redis:6379/0", "redis://test-user:test-password@redis:6379/0"):
+                with self.subTest(endpoint=endpoint.namespace, configuration=url), \
+                        patch.object(endpoint, "redis_url", url), \
+                        self.assertRaisesRegex(RuntimeError, "debe compartir Redis") as failure:
+                    checked_profile()
+                self.assertNotIn(url, str(failure.exception))
+
     def test_mismatched_endpoint_configuration_is_rejected(self):
         with patch.object(settings, "ml_item_pictures_max_requests_per_window", settings.ml_item_pictures_max_requests_per_window + 1):
             with self.assertRaisesRegex(RuntimeError, "pictures"):
