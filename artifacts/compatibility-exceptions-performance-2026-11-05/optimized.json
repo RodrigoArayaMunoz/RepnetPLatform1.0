@@ -1,0 +1,150 @@
+{
+  "baseline_ref": null,
+  "mode": "offline simulated API and Redis",
+  "rate_clock_scale": 0,
+  "synthetic_latency_ms": 2,
+  "repeat": 3,
+  "scenarios": [
+    {
+      "scenario": "unique",
+      "rows_per_job": 120,
+      "jobs": 1,
+      "unique_valid_items": 120,
+      "success_rows": 120,
+      "error_rows": 0,
+      "requests": 120,
+      "post_requests": 120,
+      "get_requests": 0,
+      "http_400": 0,
+      "http_404": 0,
+      "http_429": 0,
+      "retries": 0,
+      "verified_exceptions": 120,
+      "local_elapsed_seconds": 0.413643,
+      "simulated_elapsed_seconds": null,
+      "maximum_requests_in_60_seconds": null,
+      "supabase_http_requests_in_job": 0,
+      "job_progress_updates": 13,
+      "local_elapsed_samples": [
+        0.421241,
+        0.407603,
+        0.413643
+      ]
+    },
+    {
+      "scenario": "duplicates",
+      "rows_per_job": 600,
+      "jobs": 1,
+      "unique_valid_items": 120,
+      "success_rows": 600,
+      "error_rows": 0,
+      "requests": 120,
+      "post_requests": 120,
+      "get_requests": 0,
+      "http_400": 0,
+      "http_404": 0,
+      "http_429": 0,
+      "retries": 0,
+      "verified_exceptions": 120,
+      "local_elapsed_seconds": 0.415757,
+      "simulated_elapsed_seconds": null,
+      "maximum_requests_in_60_seconds": null,
+      "supabase_http_requests_in_job": 0,
+      "job_progress_updates": 32,
+      "local_elapsed_samples": [
+        0.415757,
+        0.438317,
+        0.382559
+      ]
+    },
+    {
+      "scenario": "invalid",
+      "rows_per_job": 100,
+      "jobs": 1,
+      "unique_valid_items": 40,
+      "success_rows": 40,
+      "error_rows": 60,
+      "requests": 40,
+      "post_requests": 40,
+      "get_requests": 0,
+      "http_400": 0,
+      "http_404": 0,
+      "http_429": 0,
+      "retries": 0,
+      "verified_exceptions": 40,
+      "local_elapsed_seconds": 0.138683,
+      "simulated_elapsed_seconds": null,
+      "maximum_requests_in_60_seconds": null,
+      "supabase_http_requests_in_job": 0,
+      "job_progress_updates": 10,
+      "local_elapsed_samples": [
+        0.085744,
+        0.138683,
+        0.161664
+      ]
+    },
+    {
+      "scenario": "existing",
+      "rows_per_job": 120,
+      "jobs": 1,
+      "unique_valid_items": 120,
+      "success_rows": 120,
+      "error_rows": 0,
+      "requests": 240,
+      "post_requests": 120,
+      "get_requests": 120,
+      "http_400": 120,
+      "http_404": 0,
+      "http_429": 0,
+      "retries": 0,
+      "verified_exceptions": 120,
+      "local_elapsed_seconds": 0.810438,
+      "simulated_elapsed_seconds": null,
+      "maximum_requests_in_60_seconds": null,
+      "supabase_http_requests_in_job": 0,
+      "job_progress_updates": 13,
+      "local_elapsed_samples": [
+        0.788786,
+        0.810438,
+        0.860284
+      ]
+    },
+    {
+      "scenario": "lost_response",
+      "rows_per_job": 120,
+      "jobs": 1,
+      "unique_valid_items": 120,
+      "success_rows": 120,
+      "error_rows": 0,
+      "requests": 132,
+      "post_requests": 120,
+      "get_requests": 12,
+      "http_400": 0,
+      "http_404": 0,
+      "http_429": 0,
+      "retries": 0,
+      "verified_exceptions": 120,
+      "local_elapsed_seconds": 0.500833,
+      "simulated_elapsed_seconds": null,
+      "maximum_requests_in_60_seconds": null,
+      "supabase_http_requests_in_job": 0,
+      "job_progress_updates": 13,
+      "local_elapsed_samples": [
+        0.500833,
+        0.406574,
+        0.507552
+      ]
+    }
+  ],
+  "reader": {
+    "rows": 10000,
+    "elapsed_seconds": 1.676,
+    "peak_python_bytes": 4286366
+  },
+  "limitations": [
+    "No live Mercado Libre or Supabase measurements.",
+    "Without rate-scale, admission is mocked and only local execution is timed.",
+    "Existing exceptions and ambiguous writes require verification; this can add reads.",
+    "Supabase count excludes initial token acquisition, upload and queue/final database state."
+  ]
+}

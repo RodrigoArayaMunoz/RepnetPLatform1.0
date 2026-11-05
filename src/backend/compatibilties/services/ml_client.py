@@ -5,7 +5,7 @@ import time
 import math
 from datetime import timezone
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import httpx
 from fastapi import HTTPException
@@ -120,6 +120,7 @@ class MercadoLibreClient:
         metrics: Any | None = None,
         expected_status_codes: set[int] | None = None,
         timeout_seconds: float | None = None,
+        reconcile_write: Callable[[int | None], Awaitable[dict | None]] | None = None,
     ) -> Any:
         if not self.client:
             raise RuntimeError("MercadoLibreClient no inicializado")
@@ -194,6 +195,16 @@ class MercadoLibreClient:
                         status_code=401,
                         detail="Token inválido o expirado",
                     )
+
+                waited_retry_after = 0.0
+                if reconcile_write is not None and response.status_code in {400, 500, 502, 503, 504}:
+                    if response.status_code >= 500:
+                        waited_retry_after = _parse_retry_after_seconds(response) or 0.0
+                        if waited_retry_after:
+                            await asyncio.sleep(waited_retry_after)
+                    confirmed = await reconcile_write(response.status_code)
+                    if confirmed is not None:
+                        return confirmed
 
                 if (
                     response.status_code in retryable_status
@@ -298,7 +309,7 @@ class MercadoLibreClient:
                             ),
                         ),
                     )
-                    delay += random.uniform(0, 0.5)
+                    delay = max(0.0, delay - waited_retry_after) + random.uniform(0, 0.5)
                     await asyncio.sleep(delay)
                     continue
 
@@ -339,6 +350,10 @@ class MercadoLibreClient:
                 httpx.PoolTimeout,
             ) as exc:
                 last_error = exc
+                if reconcile_write is not None:
+                    confirmed = await reconcile_write(None)
+                    if confirmed is not None:
+                        return confirmed
 
                 if attempt == settings.ml_retry_attempts:
                     break
@@ -351,6 +366,10 @@ class MercadoLibreClient:
 
             except httpx.HTTPError as exc:
                 last_error = exc
+                if reconcile_write is not None:
+                    confirmed = await reconcile_write(None)
+                    if confirmed is not None:
+                        return confirmed
 
                 if attempt == settings.ml_retry_attempts:
                     break
@@ -862,7 +881,24 @@ class MercadoLibreClient:
         user_id: int | str | None = None,
         rate_limiter: Any | None = None,
         metrics: Any | None = None,
+        verification_rate_limiter: Any | None = None,
     ) -> dict:
+        if not isinstance(comment, str) or not comment.strip() or len(comment) > 255:
+            raise HTTPException(status_code=400, detail="El comentario debe tener entre 1 y 255 caracteres")
+
+        async def reconcile(status: int | None) -> dict | None:
+            # A failed POST response may follow a committed write. Only a
+            # current, explicit true is enough to avoid writing it again.
+            # A failed/malformed verification aborts instead of retrying blind.
+            state = await self.get_item_compatibility_exception(
+                access_token=access_token, item_id=item_id, user_id=user_id,
+                rate_limiter=verification_rate_limiter, metrics=metrics,
+            )
+            if state["has_exception"]:
+                return {"has_exception": True, "already_applied": True,
+                        "recovered_after_error": status != 400}
+            return None
+
         data = await self.request(
             "POST",
             f"/items/{item_id}/compatibilities/exception",
@@ -872,8 +908,25 @@ class MercadoLibreClient:
             rate_limiter=rate_limiter,
             metrics=metrics,
             timeout_seconds=settings.ml_compatibility_http_timeout_seconds,
+            reconcile_write=reconcile if verification_rate_limiter is not None else None,
         )
         return data if isinstance(data, dict) else {"raw_response": data}
+
+    async def get_item_compatibility_exception(
+        self, access_token: str | None, item_id: str,
+        user_id: int | str | None = None, rate_limiter: Any | None = None,
+        metrics: Any | None = None,
+    ) -> dict:
+        data = await self.request(
+            "GET", f"/items/{item_id}/compatibilities/exception",
+            access_token=access_token, user_id=user_id, rate_limiter=rate_limiter,
+            metrics=metrics, timeout_seconds=settings.ml_compatibility_http_timeout_seconds,
+        )
+        if not isinstance(data, dict) or type(data.get("has_exception")) is not bool:
+            if metrics is not None:
+                metrics.ml_technical_errors += 1
+            raise HTTPException(status_code=502, detail="Respuesta inválida al verificar la excepción de compatibilidad")
+        return data
 
 def extract_values_list(data: Any) -> list[dict]:
     if isinstance(data, list):

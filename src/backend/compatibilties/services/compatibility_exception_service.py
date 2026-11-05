@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+import re
 from typing import Any
 
 import pandas as pd
@@ -10,13 +11,16 @@ from fastapi import HTTPException
 from config import settings
 from services.compatibility_service import (
     COMPATIBILITY_EXCEPTION_WRITE_RATE_LIMITER,
+    COMPATIBILITY_RATE_LIMITER,
+    READ_RATE_LIMITER,
     JobMetrics,
     call_ml,
     get_write_rate_policy,
 )
-from services.excel_service import extract_item_id, normalize_text
+from services.excel_service import normalize_text, open_xlsx_rows
 from services.job_store import JobStore
 from services.ml_client import ml_client
+from services.redis_rate_limiter import CombinedRateLimiter
 from services.process_chunking_service import (
     chunk_sequence,
     count_chunks,
@@ -26,6 +30,10 @@ from services.process_chunking_service import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Recovery reads also consume the compatibility allowance conservatively, so
+# checking existing/uncertain writes cannot add traffic above the app budget.
+EXCEPTION_VERIFICATION_RATE_LIMITER = CombinedRateLimiter(COMPATIBILITY_RATE_LIMITER, READ_RATE_LIMITER)
 
 MLC_COLUMN_ALIASES = [
     "MLC",
@@ -96,26 +104,53 @@ def _resolve_mlc_column(df: pd.DataFrame) -> str:
     )
 
 
+def _exception_item_id(value: Any) -> str | None:
+    match = re.search(r"\b(ML[AMCBU]|MCO)-?(\d+)\b", normalize_text(value), re.IGNORECASE)
+    return (match.group(1) + match.group(2)).upper() if match else None
+
+
 def load_compatibility_exception_rows(file_path: str) -> list[dict[str, Any]]:
-    df = _load_dataframe(file_path)
-
-    if len(df.index) == 0:
-        raise ValueError("El archivo no tiene filas")
-
-    mlc_column = _resolve_mlc_column(df)
     rows: list[dict[str, Any]] = []
-
-    for index, value in enumerate(df[mlc_column].tolist()):
-        item_id = extract_item_id(value)
+    def append_row(value):
+        item_id = _exception_item_id(value)
         rows.append(
             {
                 "item_id": item_id,
                 "mlc_raw": normalize_text(value),
-                "original_row_index": index,
+                "original_row_index": len(rows),
             }
         )
-
+    if os.path.splitext(file_path)[1].lower() == ".xlsx":
+        # Keep only the requested column; avoid a second workbook parse and a
+        # full DataFrame for large imports. The context manager closes the file.
+        with open_xlsx_rows(file_path) as (headers, values):
+            column = headers.index(_resolve_mlc_column(pd.DataFrame(columns=headers)))
+            for cells in values:
+                append_row(cells[column] if column < len(cells) else None)
+    else:
+        df = _load_dataframe(file_path)
+        for value in df[_resolve_mlc_column(df)].tolist():
+            append_row(value)
+    if not rows:
+        raise ValueError("El archivo no tiene filas")
     return rows
+
+
+def plan_exception_rows(rows: list[dict]) -> list[dict]:
+    """One operation per listing for the whole file, with every row retained."""
+    plan = []
+    by_item = {}
+    for index, row in enumerate(rows):
+        item_id = _exception_item_id(row.get("item_id"))
+        row = {**row, "item_id": item_id}
+        if item_id and item_id in by_item:
+            by_item[item_id]["indices"].append(index)
+            continue
+        entry = {"row": row, "indices": [index]}
+        plan.append(entry)
+        if item_id:
+            by_item[item_id] = entry
+    return plan
 
 
 async def _process_exception_row(
@@ -125,7 +160,7 @@ async def _process_exception_row(
     comment: str,
     metrics: JobMetrics,
 ) -> dict[str, Any]:
-    item_id = row.get("item_id")
+    item_id = _exception_item_id(row.get("item_id"))
     original_row_index = row.get("original_row_index")
 
     if not item_id:
@@ -159,13 +194,19 @@ async def _process_exception_row(
             metrics=metrics,
             limiter=COMPATIBILITY_EXCEPTION_WRITE_RATE_LIMITER,
             client_managed_retry=True,
+            verification_rate_limiter=EXCEPTION_VERIFICATION_RATE_LIMITER,
         )
+        already_applied = isinstance(response, dict) and response.get("already_applied") is True
+        reason = ("Excepción existente verificada en Mercado Libre" if already_applied
+                  else "Excepción informada correctamente")
         return {
             "ok": True,
             "item_id": item_id,
             "brand_name": "Mercado Libre",
             "model_name": "Compatibilidad no informada",
-            "reason": "Excepción informada correctamente",
+            "reason": reason,
+            "already_applied": already_applied,
+            "recovered_after_error": isinstance(response, dict) and response.get("recovered_after_error") is True,
             "comment": comment,
             "original_row_index": original_row_index,
             "ml_response": response,
@@ -173,7 +214,7 @@ async def _process_exception_row(
                 {
                     "ok": True,
                     "item_id": item_id,
-                    "reason": "Excepción informada correctamente",
+                    "reason": reason,
                     "original_row_index": original_row_index,
                 }
             ],
@@ -228,17 +269,22 @@ async def process_compatibility_exceptions_job(
     rows = load_compatibility_exception_rows(file_path)
     total_rows = len(rows)
     comment = settings.ml_compatibility_exception_comment
+    if not isinstance(comment, str) or not comment.strip() or len(comment) > 255:
+        raise ValueError("El comentario de excepción debe tener entre 1 y 255 caracteres")
+    plan = plan_exception_rows(rows)
+    unique_items = sum(bool(entry["row"].get("item_id")) for entry in plan)
+    duplicated_rows = total_rows - len(plan)
     metrics = JobMetrics()
     chunk_size = get_compatibility_chunk_size()
     pause_seconds = get_compatibility_exception_chunk_pause_seconds()
-    total_chunks = count_chunks(total_rows, chunk_size)
+    total_chunks = count_chunks(len(plan), chunk_size)
 
     JobStore.update(
         job_id,
         status="processing",
         progress=5,
         total_rows=total_rows,
-        total_unique_rows=total_rows,
+        total_unique_rows=unique_items,
         total_chunks=total_chunks,
         completed_chunks=0,
         message="Preparando archivo para informar excepciones...",
@@ -258,7 +304,7 @@ async def process_compatibility_exceptions_job(
         }
         return {"results": [], "summary": summary}
 
-    access_token = await ml_client.get_valid_token(int(user_id))
+    access_token = await ml_client.get_valid_token(int(user_id)) if unique_items else ""
 
     max_concurrency = settings.compatibility_max_concurrency
     write_policy = get_write_rate_policy()
@@ -277,16 +323,14 @@ async def process_compatibility_exceptions_job(
     progress_lock = asyncio.Lock()
     results: list[dict[str, Any] | None] = [None] * total_rows
     completed = 0
-    indexed_rows = list(enumerate(rows))
+    completed_unique = 0
+    next_progress_update = settings.job_progress_update_every
 
     async def worker(
-        index: int,
-        row: dict[str, Any],
-        *,
-        chunk_number: int,
-        total_chunks_count: int,
+        entry: dict[str, Any],
     ) -> None:
-        nonlocal completed
+        nonlocal completed, completed_unique, next_progress_update
+        row = entry["row"]
         result = await _process_exception_row(
             access_token=access_token,
             row=row,
@@ -294,23 +338,32 @@ async def process_compatibility_exceptions_job(
             comment=comment,
             metrics=metrics,
         )
-        results[index] = result
+        for position, index in enumerate(entry["indices"]):
+            original_index = rows[index].get("original_row_index", index)
+            results[index] = {
+                **result, "original_row_index": original_index, "was_reused": position > 0,
+                "results": [{**nested, "original_row_index": original_index}
+                            for nested in result.get("results", [])],
+            }
 
         async with progress_lock:
-            completed += 1
-            if completed % settings.job_progress_update_every and completed != total_rows:
+            completed += len(entry["indices"])
+            completed_unique += bool(row.get("item_id"))
+            if completed < next_progress_update and completed != total_rows:
                 return
+            next_progress_update = completed + settings.job_progress_update_every
             progress = 10 + int((completed / max(total_rows, 1)) * 85)
             JobStore.update(
                 job_id,
                 progress=min(progress, 95),
                 processed_rows=completed,
-                processed_unique_rows=completed,
-                message=f"Procesando archivo: {completed}/{total_rows} filas informadas",
+                processed_unique_rows=completed_unique,
+                metrics=metrics.to_dict(),
+                message=f"Procesando archivo: {completed}/{total_rows} filas procesadas",
             )
 
     for chunk_number, (_, chunk_entries) in enumerate(
-        chunk_sequence(indexed_rows, chunk_size),
+        chunk_sequence(plan, chunk_size),
         start=1,
     ):
         JobStore.update(
@@ -318,24 +371,19 @@ async def process_compatibility_exceptions_job(
             message=f"Procesando bloque {chunk_number}/{total_chunks}...",
         )
 
-        semaphore = asyncio.Semaphore(max_concurrency)
-
-        async def chunk_worker(index: int, row: dict[str, Any]) -> None:
-            async with semaphore:
-                await worker(
-                    index,
-                    row,
-                    chunk_number=chunk_number,
-                    total_chunks_count=total_chunks,
-                )
-
-        await asyncio.gather(
-            *(chunk_worker(index, row) for index, row in chunk_entries)
-        )
+        # Fixed worker pool: do not create a waiting asyncio task for every row.
+        pending = iter(chunk_entries)
+        async def chunk_worker() -> None:
+            for entry in pending:
+                await worker(entry)
+        await asyncio.gather(*(chunk_worker() for _ in range(min(max_concurrency, len(chunk_entries)))))
 
         JobStore.update(
             job_id,
             completed_chunks=chunk_number,
+            processed_rows=completed,
+            processed_unique_rows=completed_unique,
+            metrics=metrics.to_dict(),
             message=f"Bloque {chunk_number}/{total_chunks} completado",
         )
 
@@ -368,11 +416,16 @@ async def process_compatibility_exceptions_job(
 
     success_count = sum(1 for row in final_results if row.get("ok"))
     error_count = total_rows - success_count
-    unique_items = len({row.get("item_id") for row in final_results if row.get("item_id")})
+    unique_results = [final_results[entry["indices"][0]] for entry in plan if entry["row"].get("item_id")]
 
     summary = {
         "processed_rows": total_rows,
         "unique_rows": unique_items,
+        "duplicated_rows": duplicated_rows,
+        "reported_items": sum(bool(row.get("ok")) for row in unique_results),
+        "newly_reported_items": sum(bool(row.get("ok")) and not row.get("already_applied") for row in unique_results),
+        "already_reported_items": sum(bool(row.get("ok")) and bool(row.get("already_applied")) for row in unique_results),
+        "recovered_items": sum(bool(row.get("recovered_after_error")) for row in unique_results),
         "success_count": success_count,
         "error_count": error_count,
         "compatibilities_total": total_rows,
@@ -392,8 +445,9 @@ async def process_compatibility_exceptions_job(
         result_path=result_path,
         summary=summary,
         processed_rows=total_rows,
-        processed_unique_rows=total_rows,
-        message="Carga de excepciones de compatibilidad finalizada",
+        processed_unique_rows=unique_items,
+        metrics=metrics.to_dict(),
+        message=f"Carga finalizada: {success_count} filas correctas y {error_count} con error",
     )
 
     return {"results": final_results, "summary": summary}

@@ -1,0 +1,150 @@
+{
+  "baseline_ref": "0407a8bdb91e3b7af5e2d3c9ad47075cf530449b",
+  "mode": "offline simulated API and Redis",
+  "rate_clock_scale": 0,
+  "synthetic_latency_ms": 2,
+  "repeat": 3,
+  "scenarios": [
+    {
+      "scenario": "unique",
+      "rows_per_job": 120,
+      "jobs": 1,
+      "unique_valid_items": 120,
+      "success_rows": 120,
+      "error_rows": 0,
+      "requests": 120,
+      "post_requests": 120,
+      "get_requests": 0,
+      "http_400": 0,
+      "http_404": 0,
+      "http_429": 0,
+      "retries": 0,
+      "verified_exceptions": 120,
+      "local_elapsed_seconds": 0.390811,
+      "simulated_elapsed_seconds": null,
+      "maximum_writes_in_60_seconds": null,
+      "supabase_http_requests_in_job": 0,
+      "job_progress_updates": 13,
+      "local_elapsed_samples": [
+        0.400172,
+        0.369911,
+        0.390811
+      ]
+    },
+    {
+      "scenario": "duplicates",
+      "rows_per_job": 600,
+      "jobs": 1,
+      "unique_valid_items": 120,
+      "success_rows": 120,
+      "error_rows": 480,
+      "requests": 600,
+      "post_requests": 600,
+      "get_requests": 0,
+      "http_400": 480,
+      "http_404": 0,
+      "http_429": 0,
+      "retries": 0,
+      "verified_exceptions": 120,
+      "local_elapsed_seconds": 2.150696,
+      "simulated_elapsed_seconds": null,
+      "maximum_writes_in_60_seconds": null,
+      "supabase_http_requests_in_job": 0,
+      "job_progress_updates": 50,
+      "local_elapsed_samples": [
+        2.150696,
+        2.362215,
+        1.807958
+      ]
+    },
+    {
+      "scenario": "invalid",
+      "rows_per_job": 100,
+      "jobs": 1,
+      "unique_valid_items": 40,
+      "success_rows": 40,
+      "error_rows": 60,
+      "requests": 100,
+      "post_requests": 100,
+      "get_requests": 0,
+      "http_400": 0,
+      "http_404": 60,
+      "http_429": 0,
+      "retries": 0,
+      "verified_exceptions": 40,
+      "local_elapsed_seconds": 0.355804,
+      "simulated_elapsed_seconds": null,
+      "maximum_writes_in_60_seconds": null,
+      "supabase_http_requests_in_job": 0,
+      "job_progress_updates": 10,
+      "local_elapsed_samples": [
+        0.342653,
+        0.355804,
+        0.365142
+      ]
+    },
+    {
+      "scenario": "existing",
+      "rows_per_job": 120,
+      "jobs": 1,
+      "unique_valid_items": 120,
+      "success_rows": 0,
+      "error_rows": 120,
+      "requests": 120,
+      "post_requests": 120,
+      "get_requests": 0,
+      "http_400": 120,
+      "http_404": 0,
+      "http_429": 0,
+      "retries": 0,
+      "verified_exceptions": 120,
+      "local_elapsed_seconds": 0.219176,
+      "simulated_elapsed_seconds": null,
+      "maximum_writes_in_60_seconds": null,
+      "supabase_http_requests_in_job": 0,
+      "job_progress_updates": 13,
+      "local_elapsed_samples": [
+        0.253052,
+        0.219176,
+        0.213892
+      ]
+    },
+    {
+      "scenario": "lost_response",
+      "rows_per_job": 120,
+      "jobs": 1,
+      "unique_valid_items": 120,
+      "success_rows": 108,
+      "error_rows": 12,
+      "requests": 132,
+      "post_requests": 132,
+      "get_requests": 0,
+      "http_400": 12,
+      "http_404": 0,
+      "http_429": 0,
+      "retries": 12,
+      "verified_exceptions": 120,
+      "local_elapsed_seconds": 0.241449,
+      "simulated_elapsed_seconds": null,
+      "maximum_writes_in_60_seconds": null,
+      "supabase_http_requests_in_job": 0,
+      "job_progress_updates": 13,
+      "local_elapsed_samples": [
+        0.289898,
+        0.229632,
+        0.241449
+      ]
+    }
+  ],
+  "reader": {
+    "rows": 10000,
+    "elapsed_seconds": 1.646,
+    "peak_python_bytes": 3526921
+  },
+  "limitations": [
+    "No live Mercado Libre or Supabase measurements.",
+    "Without rate-scale, admission is mocked and only local execution is timed.",
+    "Existing exceptions and ambiguous writes require verification; this can add reads.",
+    "Supabase count excludes initial token acquisition, upload and queue/final database state."
+  ]
+}

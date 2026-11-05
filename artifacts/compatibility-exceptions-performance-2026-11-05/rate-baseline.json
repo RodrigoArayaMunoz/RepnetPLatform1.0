@@ -1,0 +1,40 @@
+{
+  "baseline_ref": "0407a8bdb91e3b7af5e2d3c9ad47075cf530449b",
+  "mode": "offline simulated API and Redis",
+  "rate_clock_scale": 10.0,
+  "synthetic_latency_ms": 2,
+  "repeat": 1,
+  "scenarios": [
+    {
+      "scenario": "duplicates",
+      "rows_per_job": 600,
+      "jobs": 1,
+      "unique_valid_items": 120,
+      "success_rows": 120,
+      "error_rows": 480,
+      "requests": 600,
+      "post_requests": 600,
+      "get_requests": 0,
+      "http_400": 480,
+      "http_404": 0,
+      "http_429": 0,
+      "retries": 0,
+      "verified_exceptions": 120,
+      "local_elapsed_seconds": 38.723988,
+      "simulated_elapsed_seconds": 387.24,
+      "maximum_requests_in_60_seconds": 96,
+      "supabase_http_requests_in_job": 0,
+      "job_progress_updates": 50,
+      "local_elapsed_samples": [
+        38.723988
+      ]
+    }
+  ],
+  "reader": null,
+  "limitations": [
+    "No live Mercado Libre or Supabase measurements.",
+    "Without rate-scale, admission is mocked and only local execution is timed.",
+    "Existing exceptions and ambiguous writes require verification; this can add reads.",
+    "Supabase count excludes initial token acquisition, upload and queue/final database state."
+  ]
+}
