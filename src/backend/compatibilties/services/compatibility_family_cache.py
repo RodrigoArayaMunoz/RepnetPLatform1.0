@@ -19,8 +19,10 @@ def family_cache_key(attributes: list[dict]) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-def _access(key: str, value: dict | None = None) -> dict | None:
+def _access(key: str, value: dict | None = None, ttl_seconds: float | None = None) -> dict | None:
     ttl = settings.compatibility_family_cache_ttl_seconds
+    if ttl_seconds is not None:
+        ttl = min(ttl, ttl_seconds)
     if not ttl:
         return None
     path = Path(settings.upload_dir) / "compatibility-family-cache.sqlite3"
@@ -28,6 +30,7 @@ def _access(key: str, value: dict | None = None) -> dict | None:
         path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(path, timeout=2)) as connection, connection:
             connection.execute("CREATE TABLE IF NOT EXISTS resolutions (key TEXT PRIMARY KEY, payload TEXT NOT NULL, expires REAL NOT NULL)")
+            connection.execute("CREATE INDEX IF NOT EXISTS resolutions_expires ON resolutions (expires)")
             if value is not None:
                 connection.execute("INSERT OR REPLACE INTO resolutions VALUES (?, ?, ?)",
                                    (key, json.dumps(value), time.time() + ttl))
@@ -45,5 +48,5 @@ async def get_family_resolution(key: str) -> dict | None:
     return await asyncio.to_thread(_access, key)
 
 
-async def save_family_resolution(key: str, value: dict) -> None:
-    await asyncio.to_thread(_access, key, value)
+async def save_family_resolution(key: str, value: dict, *, ttl_seconds: float | None = None) -> None:
+    await asyncio.to_thread(_access, key, value, ttl_seconds)

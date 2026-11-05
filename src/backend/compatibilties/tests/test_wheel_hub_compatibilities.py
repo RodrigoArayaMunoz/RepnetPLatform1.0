@@ -249,6 +249,10 @@ class WheelHubExcelFlowTests(_NoPersistentCache):
             }
 
         def request_response(method, path, **kwargs):
+            if method == "GET" and path == "/items/bulk":
+                return [{"id": item, "status_code": 200,
+                         "body": {"id": item, "category_id": "MLC161586", "user_product_id": item_targets[item]}}
+                        for item in kwargs["params"]["ids"].split(",")]
             if method == "GET" and path.startswith("/items/"):
                 return {"category_id": "MLC161586", "user_product_id": item_targets[path.rsplit("/", 1)[-1]]}
             if path == "/catalog_compatibilities/products_search/count_family_products":

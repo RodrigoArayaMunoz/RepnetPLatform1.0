@@ -245,6 +245,7 @@ async def process_excel_compatibilities_end_to_end(
                 job_id,
                 progress=min(progress, 95),
                 compatibilities_created=current_created,
+                metrics=metrics.to_dict(),
                 message=(
                     f"Procesando bloque {chunk_number}/{total_chunks}: "
                     f"{completed_batches}/{total_batches} grupos aplicados · "
@@ -283,6 +284,7 @@ async def process_excel_compatibilities_end_to_end(
             processed_unique_rows=min(total_unique_rows, completed_rows),
             completed_chunks=chunk_number,
             compatibilities_created=created_compatibilities,
+            metrics=metrics.to_dict(),
             message=(
                 f"Bloque {chunk_number}/{total_chunks} completado · "
                 f"{created_compatibilities} compatibilidades agregadas"
@@ -322,6 +324,7 @@ async def process_excel_compatibilities_end_to_end(
             0,
         ),
         summary=final_summary,
+        metrics=metrics.to_dict(),
         results=all_final_rows,
         message=(
             "Procesamiento finalizado · "

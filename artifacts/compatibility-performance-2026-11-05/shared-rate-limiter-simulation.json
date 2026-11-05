@@ -1,0 +1,28 @@
+{
+  "kind": "local simulation, not live Mercado Libre",
+  "clock_acceleration": 30,
+  "api_window_seconds": 60,
+  "api_maximum": 100,
+  "baseline": {
+    "requests": 140,
+    "workers": 2,
+    "successes": 140,
+    "http_429": 0,
+    "retries": 0,
+    "maximum_requests_in_60_seconds": 88,
+    "minimum_request_spacing_seconds": 0.2409,
+    "simulated_elapsed_seconds": 107.66,
+    "wall_elapsed_seconds": 3.589
+  },
+  "optimized": {
+    "requests": 140,
+    "workers": 2,
+    "successes": 140,
+    "http_429": 0,
+    "retries": 0,
+    "maximum_requests_in_60_seconds": 79,
+    "minimum_request_spacing_seconds": 0.5936,
+    "simulated_elapsed_seconds": 116.666,
+    "wall_elapsed_seconds": 3.889
+  }
+}

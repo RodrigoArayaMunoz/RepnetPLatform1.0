@@ -140,7 +140,12 @@ class MercadoLibreClient:
         for attempt in range(1, settings.ml_retry_attempts + 1):
             try:
                 if rate_limiter is not None:
-                    await rate_limiter.acquire()
+                    wait_started = time.monotonic()
+                    try:
+                        await rate_limiter.acquire()
+                    finally:
+                        if metrics is not None and hasattr(metrics, "ml_limiter_wait_seconds"):
+                            metrics.ml_limiter_wait_seconds += time.monotonic() - wait_started
 
                 assert access_token is not None
                 headers = self._build_headers(
@@ -153,14 +158,19 @@ class MercadoLibreClient:
                     if attempt > 1:
                         metrics.ml_retries += 1
                 request_options: dict[str, Any] = {"timeout": timeout_seconds} if timeout_seconds is not None else {}
-                response = await self.client.request(
-                    method=method,
-                    url=url,
-                    headers=headers,
-                    json=json_body,
-                    params=params,
-                    **request_options,
-                )
+                request_started = time.monotonic()
+                try:
+                    response = await self.client.request(
+                        method=method,
+                        url=url,
+                        headers=headers,
+                        json=json_body,
+                        params=params,
+                        **request_options,
+                    )
+                finally:
+                    if metrics is not None and hasattr(metrics, "ml_http_seconds"):
+                        metrics.ml_http_seconds += time.monotonic() - request_started
                 retryable_unknown_forbidden = (
                     method.upper() in {"GET", "HEAD"}
                     and _is_retryable_unknown_forbidden(response)
@@ -275,10 +285,9 @@ class MercadoLibreClient:
                             detail=response_payload,
                         )
 
-                    if response.status_code == 429 and retry_after_seconds:
-                        delay = base_delay
-                    else:
-                        delay = min(
+                    delay = max(
+                        retry_after_seconds or 0.0,
+                        min(
                             base_delay,
                             float(
                                 getattr(
@@ -287,7 +296,8 @@ class MercadoLibreClient:
                                     60.0,
                                 )
                             ),
-                        )
+                        ),
+                    )
                     delay += random.uniform(0, 0.5)
                     await asyncio.sleep(delay)
                     continue
@@ -592,13 +602,15 @@ class MercadoLibreClient:
             metrics=metrics,
         )
 
-        if isinstance(response, dict):
-            try:
-                return max(0, int(response.get("count", 0) or 0))
-            except (TypeError, ValueError):
-                return 0
-
-        return 0
+        count = response.get("count") if isinstance(response, dict) else None
+        if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+            return count
+        if isinstance(count, str) and count.strip().isascii() and count.strip().isdecimal():
+            return int(count)
+        # A malformed response must never become a cached "no matches" result.
+        if metrics is not None:
+            metrics.ml_technical_errors += 1
+        raise HTTPException(status_code=502, detail="Respuesta inválida de Mercado Libre al contar productos de la familia")
 
     async def add_user_product_compatibility(
         self,

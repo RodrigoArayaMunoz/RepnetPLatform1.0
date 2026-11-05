@@ -30,11 +30,13 @@ class JobCaches:
     vehicle_family_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
     item_detail: dict[str, dict] = field(default_factory=dict)
     item_detail_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
+    item_prefetch_errors: dict[str, HTTPException] = field(default_factory=dict)
     family_product_count: dict[
         tuple[str | None, str | None, str | None, str | None, str | None, str | None],
         int,
     ] = field(default_factory=dict)
     family_product_count_locks: dict[tuple, asyncio.Lock] = field(default_factory=dict)
+    family_product_count_expiry: dict[tuple, float] = field(default_factory=dict)
     resolved_vehicles: dict[tuple, dict] = field(default_factory=dict)
     resolved_vehicle_locks: dict[tuple, asyncio.Lock] = field(default_factory=dict)
 
@@ -47,8 +49,13 @@ class JobMetrics:
     ml_rate_limited: int = 0
     ml_http_errors: int = 0
     ml_technical_errors: int = 0
+    ml_limiter_wait_seconds: float = 0.0
+    ml_http_seconds: float = 0.0
     cache_hits: int = 0
     cache_misses: int = 0
+    negative_family_cache_hits: int = 0
+    item_multiget_requests: int = 0
+    item_multiget_loaded: int = 0
 
     def to_dict(self) -> dict:
         return {
@@ -58,8 +65,13 @@ class JobMetrics:
             "ml_rate_limited": self.ml_rate_limited,
             "ml_http_errors": self.ml_http_errors,
             "ml_technical_errors": self.ml_technical_errors,
+            "ml_limiter_wait_seconds": round(self.ml_limiter_wait_seconds, 3),
+            "ml_http_seconds": round(self.ml_http_seconds, 3),
             "cache_hits": self.cache_hits,
             "cache_misses": self.cache_misses,
+            "negative_family_cache_hits": self.negative_family_cache_hits,
+            "item_multiget_requests": self.item_multiget_requests,
+            "item_multiget_loaded": self.item_multiget_loaded,
         }
 
 
@@ -295,6 +307,17 @@ def build_product_family_key(product_family: dict) -> str:
     return json.dumps(product_family, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def _negative_family_ttl_seconds() -> float:
+    configured = settings.compatibility_family_cache_ttl_seconds
+    return min(300.0, float(configured)) if configured > 0 else 300.0
+
+
+def _expire_negative_product_count(caches: JobCaches, key: tuple) -> None:
+    if caches.family_product_count_expiry.get(key, float("inf")) <= time.monotonic():
+        caches.family_product_count.pop(key, None)
+        caches.family_product_count_expiry.pop(key, None)
+
+
 async def count_vehicle_family_products(
     access_token: str,
     user_id: int | str | None,
@@ -308,6 +331,7 @@ async def count_vehicle_family_products(
     metrics: JobMetrics,
 ) -> tuple[int, list[dict[str, str]]]:
     key = (brand_id, model_id, year_id, version_id, transmission_id, engine_id)
+    _expire_negative_product_count(caches, key)
     cached = _cache_get(caches.family_product_count, key, metrics)
 
     attributes = build_vehicle_family_attributes(
@@ -323,6 +347,7 @@ async def count_vehicle_family_products(
         return int(cached), attributes
 
     async with caches.family_product_count_locks.setdefault(key, asyncio.Lock()):
+        _expire_negative_product_count(caches, key)
         if key in caches.family_product_count:
             metrics.cache_hits += 1
             return caches.family_product_count[key], attributes
@@ -338,6 +363,8 @@ async def count_vehicle_family_products(
         )
         resolved_count = max(0, int(count or 0))
         caches.family_product_count[key] = resolved_count
+        if not 1 <= resolved_count <= 200:
+            caches.family_product_count_expiry[key] = time.monotonic() + _negative_family_ttl_seconds()
         return resolved_count, attributes
 
 
@@ -351,6 +378,8 @@ async def get_item_detail_cached(
     cached = _cache_get(caches.item_detail, item_id, metrics)
     if item_id in caches.item_detail:
         return cached
+    if item_id in caches.item_prefetch_errors:
+        raise caches.item_prefetch_errors[item_id]
 
     item_lock = caches.item_detail_locks.setdefault(item_id, asyncio.Lock())
     async with item_lock:
@@ -369,6 +398,91 @@ async def get_item_detail_cached(
         )
         caches.item_detail[item_id] = data
         return data
+
+
+async def prefetch_item_details(
+    *, access_token: str, user_id: int | str | None, rows: list[dict],
+    caches: JobCaches, metrics: JobMetrics,
+) -> None:
+    """Read up to 20 targets per call; incomplete members use the normal GET.
+
+    The current bulk contract uses status_code and body-prefixed field filters.
+    Global authentication/quota/server failures are carried to the rows instead
+    of multiplying an exhausted bulk request into twenty individual retries.
+    """
+    item_ids = list(dict.fromkeys(
+        item_id for row in rows
+        if (item_id := extract_item_id(get_row_value(row, "ASOCIACION ML")))
+        and item_id not in caches.item_detail
+        and all(get_row_value(row, field) not in (None, "") for field in (
+            "MARCA", "MODELO", "AÑO", "VERSION", "CILINDRADA", "TRANSMISION",
+        ))
+        and parse_year_value(get_row_value(row, "AÑO")) is not None
+    ))
+    for item_id in item_ids:
+        caches.item_prefetch_errors.pop(item_id, None)
+    if len(item_ids) < 2:
+        return
+    for start in range(0, len(item_ids), 20):
+        batch = item_ids[start:start + 20]
+        if len(batch) == 1:
+            continue
+        metrics.item_multiget_requests += 1
+        try:
+            payload = await call_ml(
+                ml_client.request, "GET", "/items/bulk", access_token=access_token,
+                user_id=user_id,
+                params={"ids": ",".join(batch),
+                        "attributes": "body.id,body.category_id,body.user_product_id"},
+                metrics=metrics, limiter=READ_RATE_LIMITER, client_managed_retry=True,
+            )
+        except HTTPException as exc:
+            if exc.status_code in {400, 404, 405}:
+                # An unavailable bulk resource can still be served individually.
+                return
+            for item_id in item_ids[start:]:
+                caches.item_prefetch_errors[item_id] = exc
+            return
+        except Exception:
+            failure = HTTPException(status_code=502, detail="No se pudo consultar el lote de publicaciones")
+            for item_id in item_ids[start:]:
+                caches.item_prefetch_errors[item_id] = failure
+            return
+        if not isinstance(payload, list):
+            return
+        requested = set(batch)
+        quota_limited = False
+        member_errors = False
+        for entry in payload:
+            if not isinstance(entry, dict):
+                continue
+            status = entry.get("status_code")
+            if status in {401, 403, 429, 500, 502, 503, 504} and entry.get("id") in requested:
+                # Bulk can return HTTP 200 while individual members are blocked.
+                # Do not turn those failures into one retry chain per listing.
+                caches.item_prefetch_errors[entry["id"]] = HTTPException(
+                    status_code=status, detail=f"Mercado Libre no pudo consultar la publicación (HTTP {status})",
+                )
+                quota_limited = quota_limited or status == 429
+                member_errors = True
+                continue
+            if status != 200:
+                continue
+            body = entry.get("body")
+            if not isinstance(body, dict):
+                continue
+            item_id = body.get("id")
+            if item_id not in requested or entry.get("id") not in (None, item_id):
+                continue
+            if not body.get("category_id") or not body.get("user_product_id"):
+                continue
+            caches.item_detail[item_id] = body
+            metrics.item_multiget_loaded += 1
+        if member_errors:
+            metrics.ml_http_errors += 1
+        if quota_limited:
+            metrics.ml_rate_limited += 1
+            await READ_RATE_LIMITER.penalize(max(60.0, settings.ml_retry_429_cooldown_seconds))
 
 
 def dedup_key(row: dict) -> tuple:
@@ -477,8 +591,13 @@ async def resolve_named_vehicle_family(*, access_token, user_id, catalog_cache, 
         cached = caches.vehicle_families.get(key)
         if cached is None:
             cached = await get_family_resolution(key)
-        if cached and 1 <= cached.get("count", 0) <= 200:
+        if (cached is not None and isinstance(cached.get("count"), int)
+                and cached["count"] >= 0 and isinstance(cached.get("attributes"), list)
+                and (1 <= cached["count"] <= 200
+                     or cached.get("cache_expires_at", 0) > time.time())):
             metrics.cache_hits += 1
+            if not 1 <= cached["count"] <= 200:
+                metrics.negative_family_cache_hits += 1
             caches.vehicle_families[key] = cached
             return cached
         try:
@@ -500,6 +619,13 @@ async def resolve_named_vehicle_family(*, access_token, user_id, catalog_cache, 
         if 1 <= result["count"] <= 200:
             caches.vehicle_families[key] = result
             await save_family_resolution(key, result)
+        else:
+            # Only completed catalog lookups reach this branch. HTTP, auth and
+            # network failures must never become a cached absence of vehicles.
+            ttl = _negative_family_ttl_seconds()
+            result["cache_expires_at"] = time.time() + ttl
+            caches.vehicle_families[key] = result
+            await save_family_resolution(key, result, ttl_seconds=ttl)
         return result
 
 
@@ -696,28 +822,6 @@ async def resolve_vehicle_product_row(
         )
 
     try:
-        item_detail = await get_item_detail_cached(
-            access_token=access_token,
-            user_id=user_id,
-            item_id=item_id,
-            caches=caches,
-            metrics=metrics,
-        )
-        category_id = normalize_text(item_detail.get("category_id"))
-        user_product_id = normalize_text(item_detail.get("user_product_id"))
-        if not category_id or not user_product_id:
-            return _build_error_result(
-                item_id,
-                "La publicación no tiene category_id o user_product_id",
-                brand_name=brand_name,
-                model_name=model_name,
-                version_name=version_name,
-                engine_name=engine_name,
-                transmission_name=transmission_name,
-                year=year,
-                error_code="MISSING_ITEM_COMPATIBILITY_TARGET",
-            )
-
         required_values = {
             "MARCA": brand_name,
             "MODELO": model_name,
@@ -742,6 +846,28 @@ async def resolve_vehicle_product_row(
                 transmission_name=transmission_name,
                 year=year,
                 error_code="MISSING_REQUIRED_VEHICLE_DATA",
+            )
+
+        item_detail = await get_item_detail_cached(
+            access_token=access_token,
+            user_id=user_id,
+            item_id=item_id,
+            caches=caches,
+            metrics=metrics,
+        )
+        category_id = normalize_text(item_detail.get("category_id"))
+        user_product_id = normalize_text(item_detail.get("user_product_id"))
+        if not category_id or not user_product_id:
+            return _build_error_result(
+                item_id,
+                "La publicación no tiene category_id o user_product_id",
+                brand_name=brand_name,
+                model_name=model_name,
+                version_name=version_name,
+                engine_name=engine_name,
+                transmission_name=transmission_name,
+                year=year,
+                error_code="MISSING_ITEM_COMPATIBILITY_TARGET",
             )
 
         if settings.compatibility_use_value_names:
@@ -1029,6 +1155,10 @@ async def process_unique_rows_chunk(
                 except Exception:
                     pass
 
+    await prefetch_item_details(
+        access_token=access_token, user_id=user_id,
+        rows=[entry["row"] for entry in unique_entries], caches=caches, metrics=metrics,
+    )
     await asyncio.gather(*(worker(i, entry) for i, entry in enumerate(unique_entries)))
 
     final_results = [
@@ -1083,10 +1213,11 @@ async def process_rows_for_job(
                 message="Preparando catálogo de Mercado Libre...",
             )
 
-        catalog_data = await catalog_cache.preload_all(
-            access_token,
-            user_id=user_id,
-        )
+        if not settings.compatibility_use_value_names:
+            catalog_data = await catalog_cache.preload_all(
+                access_token,
+                user_id=user_id,
+            )
 
     if manage_job_updates and catalog_data is not None:
         JobStore.update(
@@ -1176,6 +1307,10 @@ async def process_rows_for_job(
                 except Exception:
                     pass
 
+    await prefetch_item_details(
+        access_token=access_token, user_id=user_id,
+        rows=[entry["row"] for entry in unique_entries], caches=caches, metrics=metrics,
+    )
     await asyncio.gather(*(worker(i, entry) for i, entry in enumerate(unique_entries)))
 
     final_unique_results = [

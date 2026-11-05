@@ -1,4 +1,5 @@
 import asyncio
+import math
 import time
 import uuid
 
@@ -16,6 +17,16 @@ class CombinedRateLimiter:
         )
 
     async def acquire(self) -> None:
+        # Reserving the endpoint first and then waiting for the global budget
+        # lets queued requests leave at the (faster) global rate afterwards.
+        # All Redis budgets must be reserved at the same instant.
+        if self.limiters and all(
+            isinstance(limiter, RedisWindowRateLimiter)
+            and limiter.redis_url == self.limiters[0].redis_url
+            for limiter in self.limiters
+        ):
+            await self.limiters[0]._acquire_together(self.limiters)
+            return
         for limiter in self.limiters:
             await limiter.acquire()
 
@@ -35,6 +46,7 @@ class RedisWindowRateLimiter:
         window_seconds: int | None = None,
         cooldown_seconds: float = 0.0,
     ):
+        self.redis_url = redis_url
         self.client = redis.from_url(redis_url, decode_responses=True)
         self.namespace = namespace
         self.requests_per_second = max(0.05, float(requests_per_second))
@@ -55,80 +67,79 @@ class RedisWindowRateLimiter:
         self._cooldown_key = f"rate:{self.namespace}:cooldown_until"
 
     async def acquire(self) -> None:
+        await self._acquire_together((self,))
+
+    async def _acquire_together(self, limiters) -> None:
+        # Every existing worker uses the same keys. WATCH also observes
+        # reservations/penalties made by standalone limiters or older workers.
+        limiters = tuple(dict.fromkeys(limiters))
+        watched_keys = [key for limiter in limiters for key in (
+            limiter._next_allowed_key, limiter._window_key, limiter._cooldown_key,
+        )]
         while True:
             now = time.time()
 
             try:
                 async with self.client.pipeline(transaction=True) as pipe:
-                    watched_keys = [self._next_allowed_key]
-                    if self.max_requests_per_window and self.window_seconds:
-                        watched_keys.extend([self._window_key, self._cooldown_key])
-
                     await pipe.watch(*watched_keys)
-                    raw_value = await pipe.get(self._next_allowed_key)
-                    next_allowed_at = float(raw_value) if raw_value else 0.0
-
-                    if self.max_requests_per_window and self.window_seconds:
-                        raw_cooldown = await pipe.get(self._cooldown_key)
+                    wait_seconds = 0.0
+                    for limiter in limiters:
+                        raw_value = await pipe.get(limiter._next_allowed_key)
+                        next_allowed_at = float(raw_value) if raw_value else 0.0
+                        raw_cooldown = await pipe.get(limiter._cooldown_key)
                         cooldown_until = float(raw_cooldown) if raw_cooldown else 0.0
-
-                        if cooldown_until > now:
-                            await pipe.reset()
-                            await asyncio.sleep(max(0.05, cooldown_until - now))
+                        wait_seconds = max(wait_seconds, next_allowed_at - now, cooldown_until - now)
+                        if not (limiter.max_requests_per_window and limiter.window_seconds):
                             continue
-
-                    if next_allowed_at > now:
-                        await pipe.reset()
-                        await asyncio.sleep(max(0.05, next_allowed_at - now))
-                        continue
-
-                    if self.max_requests_per_window and self.window_seconds:
-                        window_start = now - self.window_seconds
+                        window_start = now - limiter.window_seconds
                         current_window_count = await pipe.zcount(
-                            self._window_key,
+                            limiter._window_key,
                             window_start,
                             "+inf",
                         )
 
-                        if current_window_count >= self.max_requests_per_window:
+                        if current_window_count >= limiter.max_requests_per_window:
                             oldest = await pipe.zrangebyscore(
-                                self._window_key,
+                                limiter._window_key,
                                 window_start,
                                 "+inf",
                                 start=0,
                                 num=1,
                                 withscores=True,
                             )
-                            await pipe.reset()
                             # A full local window is normal flow control. Wait
                             # only until its oldest request expires; API 429s
                             # apply their explicit cooldown through penalize().
-                            wait_seconds = (
-                                oldest[0][1] + self.window_seconds - now + 0.001
-                                if oldest else 0.05
+                            wait_seconds = max(
+                                wait_seconds,
+                                oldest[0][1] + limiter.window_seconds - now + 0.001
+                                if oldest else 0.05,
                             )
-                            await asyncio.sleep(max(0.05, wait_seconds))
-                            continue
+                    if wait_seconds > 0:
+                        await pipe.reset()
+                        await asyncio.sleep(max(0.05, wait_seconds))
+                        continue
 
-                    reserved_until = max(now, next_allowed_at) + self.min_interval
+                    # Redis reads may have taken time; start the reservation
+                    # when committing instead of spending part of its interval
+                    # while checking the budgets. The earlier window count is
+                    # conservative if entries expired during those reads.
+                    now = time.time()
                     pipe.multi()
-                    pipe.set(
-                        self._next_allowed_key,
-                        f"{reserved_until:.6f}",
-                        ex=max(2, int(self.min_interval * 4) + 2),
-                    )
-
-                    if self.max_requests_per_window and self.window_seconds:
-                        member = f"{now:.6f}:{uuid.uuid4().hex}"
-                        pipe.zremrangebyscore(self._window_key, "-inf", window_start)
-                        pipe.zadd(self._window_key, {member: now})
-                        pipe.expire(
-                            self._window_key,
-                            max(
-                                2,
-                                int(self.window_seconds + self.cooldown_seconds) + 5,
-                            ),
+                    for limiter in limiters:
+                        pipe.set(
+                            limiter._next_allowed_key,
+                            f"{now + limiter.min_interval:.6f}",
+                            ex=max(2, math.ceil(limiter.min_interval * 4) + 2),
                         )
+                        if limiter.max_requests_per_window and limiter.window_seconds:
+                            member = f"{now:.6f}:{uuid.uuid4().hex}"
+                            pipe.zremrangebyscore(limiter._window_key, "-inf", now - limiter.window_seconds)
+                            pipe.zadd(limiter._window_key, {member: now})
+                            pipe.expire(
+                                limiter._window_key,
+                                max(2, math.ceil(limiter.window_seconds + limiter.cooldown_seconds) + 5),
+                            )
 
                     await pipe.execute()
                     return
@@ -156,7 +167,9 @@ class RedisWindowRateLimiter:
                     pipe.set(
                         self._next_allowed_key,
                         f"{penalized_until:.6f}",
-                        ex=max(2, int(cooldown_seconds) + 5),
+                        # A shorter concurrent penalty must not expire a
+                        # longer Retry-After installed by another worker.
+                        ex=max(2, math.ceil(penalized_until - now) + 5),
                     )
                     await pipe.execute()
                     return

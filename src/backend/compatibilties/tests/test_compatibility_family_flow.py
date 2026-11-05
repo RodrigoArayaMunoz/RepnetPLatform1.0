@@ -323,7 +323,7 @@ class CompatibilityFamilyResolutionTests(unittest.IsolatedAsyncioTestCase):
             "MISSING_REQUIRED_VEHICLE_DATA",
         )
         self.assertIn("TRANSMISION", result["reason"])
-        get_item.assert_awaited_once()
+        get_item.assert_not_awaited()
         contextual_resolver.assert_not_awaited()
 
     def test_same_vehicle_on_two_items_validates_both_mlcs(self):

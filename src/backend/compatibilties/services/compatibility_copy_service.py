@@ -8,7 +8,8 @@ from collections import Counter, defaultdict
 from config import settings
 from services.compatibility_batch_service import (
     _applied_row_key, build_compat_summary, build_final_row_results,
-    build_grouped_product_families, process_compatibility_batches, validate_resolved_family_rows,
+    build_grouped_product_families, chunk_product_families,
+    process_compatibility_batches, validate_resolved_family_rows,
 )
 from services.compatibility_family_cache import get_family_resolution, save_family_resolution
 from services.compatibility_service import COMPATIBILITY_WRITE_RATE_LIMITER, READ_RATE_LIMITER, call_ml
@@ -61,6 +62,27 @@ def _signature(entries, user_id):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+def copy_is_cost_effective(entries):
+    """Copy only when saved write budget exceeds its extra verified reads.
+
+    A copy needs target preflight, source revalidation and target verification.
+    Ordinary writes also verify the target; preparing the source adds one read.
+    Charge all three extra reads to the first copy, conservatively, even when
+    several destinations can amortize that source preflight.
+    """
+    if not entries or not 0 < sum(entry["matched_products_count"] for entry in entries) <= 200:
+        return False
+    batches = sum(1 for _ in chunk_product_families(entries, batch_size=settings.compat_batch_size))
+    read_rate = max(0.05, float(settings.ml_read_requests_per_second))
+    write_rate = min(
+        float(settings.ml_compatibility_write_requests_per_second),
+        settings.ml_compatibility_max_requests_per_window / settings.ml_compatibility_window_seconds,
+        float(settings.ml_write_requests_per_second),
+        settings.ml_write_max_requests_per_window / settings.ml_write_window_seconds,
+    )
+    return (batches - 1) / max(0.05, write_rate) > 3 / read_rate
+
+
 async def process_complete_item_batches(*, access_token, user_id, rows, metrics, state,
                                         copy_candidates: set[str] | frozenset[str] = frozenset(), on_progress=None):
     by_item = defaultdict(list)
@@ -71,9 +93,16 @@ async def process_complete_item_batches(*, access_token, user_id, rows, metrics,
         entries = build_grouped_product_families(item_rows).get(item_id, [])
         signature = _signature(entries, user_id) if entries and all(row.get("ok") for row in item_rows) else None
         prepared[item_id] = (item_rows, entries, signature)
+    eligible_copy_items = {
+        item_id for item_id, (_, entries, signature) in prepared.items()
+        if settings.compatibility_enable_copy and item_id in copy_candidates
+        and signature and copy_is_cost_effective(entries)
+    }
     groups = defaultdict(list)
     for item_id, (_, _, signature) in prepared.items():
-        groups[signature or ("invalid:" + item_id)].append(item_id)
+        # Only copies depend on a source finishing first. Ordinary writes to
+        # different listings can use the existing bounded concurrency.
+        groups[signature if item_id in eligible_copy_items else ("item:" + item_id)].append(item_id)
     outcomes = {}
     semaphore = asyncio.Semaphore(settings.compat_batch_concurrency)
     completed = 0
@@ -119,7 +148,7 @@ async def process_complete_item_batches(*, access_token, user_id, rows, metrics,
                 before = await read(up)
                 if before is not None and _equal_snapshot(before, checkpoint["products"]):
                     return successful_reuse(item_rows, entries, 0, "already_applied", {})
-            if settings.compatibility_enable_copy and item_id in copy_candidates:
+            if item_id in eligible_copy_items:
                 source = state.copy_sources.get(signature) or await get_family_resolution(copy_key)
                 if before is None:
                     before = await read(up)
@@ -149,7 +178,7 @@ async def process_complete_item_batches(*, access_token, user_id, rows, metrics,
             first_batch["created_compatibilities_count"] = first_batch.get("created_compatibilities_count", 0) + copy_created_count
             first_batch["creation_committed"] = True
             outcome["summary"] = build_compat_summary(outcome["results"], outcome["batch_results"], metrics)
-        if all(row.get("ok") for row in outcome["results"]) and (settings.compatibility_family_cache_ttl_seconds or (settings.compatibility_enable_copy and item_id in copy_candidates)):
+        if all(row.get("ok") for row in outcome["results"]) and (settings.compatibility_family_cache_ttl_seconds or item_id in eligible_copy_items):
             try:
                 after = await read(up)
                 if after is not None:
@@ -159,7 +188,7 @@ async def process_complete_item_batches(*, access_token, user_id, rows, metrics,
                     actual = Counter((product.get("note", ""), _positions(product.get("restrictions"))) for product in after)
                     if expected == actual and after:
                         await save_family_resolution(checkpoint_key, {"products": _snapshot(after)})
-                    if (settings.compatibility_enable_copy and item_id in copy_candidates and before == [] and expected == actual
+                    if (item_id in eligible_copy_items and before == [] and expected == actual
                             and not any(product.get("reputation") for product in after) and 0 < len(after) <= 200):
                         source = {"user_product_id": up, "products": _snapshot(after)}
                         state.copy_sources[signature] = source

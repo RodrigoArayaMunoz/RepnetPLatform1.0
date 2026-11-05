@@ -92,9 +92,11 @@ class Settings(BaseSettings):
     ml_write_max_requests_per_window: int = Field(default=100, ge=1)
     ml_write_window_seconds: int = Field(default=60, ge=1)
     ml_write_cooldown_seconds: float = 120.0
-    ml_compatibility_write_requests_per_second: float = Field(default=100 / 60, gt=0)
-    ml_compatibility_max_requests_per_window: int = Field(default=100, ge=1)
-    ml_compatibility_window_seconds: int = Field(default=60, ge=1)
+    # Official add-compatibilities budget: 100 RPM per APP_ID, shared by sellers.
+    # Reject overrides that could weaken that ceiling; stricter budgets are OK.
+    ml_compatibility_write_requests_per_second: float = Field(default=100 / 60, gt=0, le=100 / 60)
+    ml_compatibility_max_requests_per_window: int = Field(default=100, ge=1, le=100)
+    ml_compatibility_window_seconds: int = Field(default=60, ge=60)
     ml_compatibility_cooldown_seconds: float = 120.0
     ml_item_pictures_requests_per_second: float = Field(default=100 / 60, gt=0)
     ml_item_pictures_max_requests_per_window: int = Field(default=100, ge=1)

@@ -13,7 +13,7 @@ from fastapi import HTTPException
 
 from config import settings
 from services.compatibility_batch_service import DEFAULT_COMPATIBILITY_NOTE
-from services.compatibility_copy_service import _products
+from services.compatibility_copy_service import _products, copy_is_cost_effective
 from services.compatibility_family_cache import get_family_resolution, save_family_resolution
 from services.compatibility_orchestrator_service import (
     plan_complete_item_chunks, process_excel_compatibilities_end_to_end,
@@ -47,6 +47,10 @@ class StatefulCompatibilityAPI:
         body = kwargs.get("json_body", {})
         self.calls.append({"method": method, "path": path, "body": copy.deepcopy(body)})
         await asyncio.sleep(0)
+        if path == "/items/bulk":
+            return [{"id": item, "status_code": 200,
+                     "body": {"id": item, "category_id": "MLC22579", "user_product_id": "MLCU" + item[3:]}}
+                    for item in kwargs["params"]["ids"].split(",")]
         if path.startswith("/items/"):
             item = path.rsplit("/", 1)[-1]
             return {"id": item, "category_id": "MLC22579", "user_product_id": "MLCU" + item[3:]}
@@ -116,6 +120,11 @@ class CompatibilityOptimizationTests(unittest.IsolatedAsyncioTestCase):
 
     def assert_success(self, outcome):
         self.assertTrue(all(row["ok"] for row in outcome["results"]), outcome["results"])
+
+    def enable_copy_safety_fixture(self):
+        self.enterContext(patch.object(settings, "compatibility_enable_copy", True))
+        # Small fixtures exercise copy integrity independently of cost selection.
+        self.enterContext(patch("services.compatibility_copy_service.copy_is_cost_effective", return_value=True))
 
     async def test_names_share_one_count_across_different_targets_under_concurrency(self):
         outcome = await self.run_rows([excel_row("MLC" + str(index)) for index in range(1, 5)])
@@ -229,7 +238,7 @@ class CompatibilityOptimizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome["summary"]["total_created_compatibilities"], 330)
 
     async def test_verified_copy_includes_metadata_and_repeats_without_writes(self):
-        self.enterContext(patch.object(settings, "compatibility_enable_copy", True))
+        self.enable_copy_safety_fixture()
         rows = [excel_row(), excel_row("MLC2")]
         outcome = await self.run_rows(rows)
         self.assert_success(outcome)
@@ -241,7 +250,7 @@ class CompatibilityOptimizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.api.writes(), [])
 
     async def test_partial_copy_is_completed_by_normal_family_post_and_put(self):
-        self.enterContext(patch.object(settings, "compatibility_enable_copy", True))
+        self.enable_copy_safety_fixture()
         self.api.copy_partial = True
         outcome = await self.run_rows([excel_row(), excel_row("MLC2")])
         self.assert_success(outcome)
@@ -250,20 +259,20 @@ class CompatibilityOptimizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.api.listings["MLCU2"]), 2)
 
     async def test_source_extra_vehicle_prevents_copy_to_other_listing(self):
-        self.enterContext(patch.object(settings, "compatibility_enable_copy", True))
+        self.enable_copy_safety_fixture()
         self.api.source_changes = lambda products: products.update({"unrelated": {"catalog_product_id": "unrelated", "source": "SELLER", "note": "Other"}})
         self.assert_success(await self.run_rows([excel_row(), excel_row("MLC2")]))
         self.assertFalse(any(write["path"].endswith("copy-paste") for write in self.api.writes()))
         self.assertNotIn("unrelated", self.api.listings["MLCU2"])
 
     async def test_copy_source_with_claims_is_excluded(self):
-        self.enterContext(patch.object(settings, "compatibility_enable_copy", True))
+        self.enable_copy_safety_fixture()
         self.api.source_changes = lambda products: next(iter(products.values())).update({"reputation": {"level": "RED", "total": 1}})
         self.assert_success(await self.run_rows([excel_row(), excel_row("MLC2")]))
         self.assertFalse(any(write["path"].endswith("copy-paste") for write in self.api.writes()))
 
     async def test_source_metadata_changes_after_registration_prevent_copy(self):
-        self.enterContext(patch.object(settings, "compatibility_enable_copy", True))
+        self.enable_copy_safety_fixture()
         reads = 0
         def change_on_second_read(products):
             nonlocal reads
@@ -276,13 +285,35 @@ class CompatibilityOptimizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(product["note"] == DEFAULT_COMPATIBILITY_NOTE for product in self.api.listings["MLCU2"].values()))
 
     async def test_copy_source_can_be_reused_across_chunks_and_jobs(self):
-        self.enterContext(patch.object(settings, "compatibility_enable_copy", True))
+        self.enable_copy_safety_fixture()
         self.enterContext(patch.object(settings, "compatibility_chunk_size", 1))
         self.assert_success(await self.run_rows([excel_row(), excel_row("MLC2")]))
         self.api.calls.clear()
         self.assert_success(await self.run_rows([excel_row("MLC3"), excel_row("MLC4")]))
         self.assertTrue(all(write["path"].endswith("copy-paste") for write in self.api.writes()))
         self.assertEqual(len(self.api.writes()), 2)
+
+    async def test_small_identical_sets_avoid_copy_preflight_and_source_reads(self):
+        self.enterContext(patch.object(settings, "compatibility_enable_copy", True))
+        outcome = await self.run_rows([excel_row(), excel_row("MLC2")])
+        self.assert_success(outcome)
+        self.assertEqual(len(self.api.writes()), 2)
+        self.assertTrue(all(call["path"].endswith("/compatibilities") for call in self.api.writes()))
+        compatibility_reads = [call for call in self.api.calls
+                               if call["method"] == "GET" and call["path"].startswith("/user-products/")]
+        self.assertEqual(len(compatibility_reads), 2)
+        self.assertEqual(outcome["summary"]["total_created_compatibilities"], 4)
+
+    async def test_large_identical_sets_still_use_verified_copy(self):
+        self.enterContext(patch.object(settings, "compatibility_enable_copy", True))
+        self.api.count = 1
+        rows = [excel_row(item, year=1900 + index) for item in ("MLC1", "MLC2") for index in range(100)]
+        outcome = await self.run_rows(rows)
+        self.assert_success(outcome)
+        self.assertEqual(len(self.api.writes()), 11)
+        self.assertEqual(outcome["summary"]["total_created_compatibilities"], 200)
+        self.assertEqual(self.api.writes()[-1]["path"], "/user-products/MLCU2/compatibilities/copy-paste")
+        self.assertEqual(self.api.listings["MLCU1"].keys(), self.api.listings["MLCU2"].keys())
 
     async def test_catalog_summary_does_not_allow_a_checkpoint_to_skip_repair(self):
         await self.run_rows([excel_row()])
@@ -310,6 +341,22 @@ class CompatibilityOptimizationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CopyContractTests(unittest.IsolatedAsyncioTestCase):
+    def test_copy_selection_accounts_for_both_budgets_and_product_cap(self):
+        entries = [{"matched_products_count": 1} for _ in range(100)]
+        with patch.object(settings, "ml_read_requests_per_second", 0.8), \
+                patch.object(settings, "ml_write_requests_per_second", 4), \
+                patch.object(settings, "ml_write_max_requests_per_window", 240), \
+                patch.object(settings, "ml_write_window_seconds", 60), \
+                patch.object(settings, "ml_compatibility_write_requests_per_second", 100 / 60), \
+                patch.object(settings, "ml_compatibility_max_requests_per_window", 100), \
+                patch.object(settings, "ml_compatibility_window_seconds", 60), \
+                patch.object(settings, "compat_batch_size", 100):
+            self.assertFalse(copy_is_cost_effective(entries[:10]))
+            self.assertTrue(copy_is_cost_effective(entries))
+            self.assertFalse(copy_is_cost_effective(entries * 3))
+            with patch.object(settings, "ml_read_requests_per_second", 0.1):
+                self.assertFalse(copy_is_cost_effective(entries))
+
     async def test_client_uses_exclusive_source_up_and_extended_information(self):
         client = MercadoLibreClient()
         with patch.object(client, "request", new=AsyncMock(return_value={})) as request:
